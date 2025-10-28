@@ -1,0 +1,150 @@
+Parfait — merci pour la précision. On part du principe 1 = accepter, 0 = refuser, et la classe minoritaire = 0 (refuser). Je garde les explications très pragmatiques pour que tu puisses directement appliquer au modèle.
+
+Ce que signifient precision / recall pour la classe 0 (refuser)
+
+Precision₀ = parmi les cas que le modèle prévoit comme refuser, quelle part sont vraiment des refus ?
+→ Haute precision₀ = quand on rejette, on rejette peu d’acceptations légitimes (peu de faux refus).
+
+Recall₀ = parmi tous les vrais cas refuser, quelle part le modèle identifie ?
+→ Haut recall₀ = on attrape la plupart des cas qui devraient être refusés (peu d’acceptations incorrectes).
+
+Trade-off logique :
+
+Favoriser precision₀ → moins de clients légitimes refusés (moins de churn), mais tu risques de laisser passer (accepter) plus de cas qui auraient dû être refusés.
+
+Favoriser recall₀ → tu bloques la plupart des dossiers qu’il faut bloquer (moins de pertes directes), mais tu risques de refuser beaucoup de demandes légitimes (impact churn / réputation).
+
+Méthode recommandée (pragmatique) — ne choisis pas une métrique arbitraire
+
+Au lieu d’optimiser uniquement precision ou recall, optimise le coût attendu (ou le profit) lié aux erreurs.
+Définis deux coûts business (même approximatifs) et minimise :
+
+cost_FN0 = coût d’accepter (prédire 1) alors que le vrai label est 0 (erreur dangereuse = on n’a pas refusé un dossier qui méritait d’être refusé).
+
+cost_FP0 = coût de rejeter (prédire 0) alors que le vrai label est 1 (erreur UX/retention = on a perdu/irrité un bon client).
+
+Formule :
+
+Coût_total(th) = N_FN0(th) * cost_FN0 + N_FP0(th) * cost_FP0
+
+
+Procédure :
+
+Calibre ton modèle pour obtenir des probabilités fiables (Platt, isotonic).
+
+Sur validation (ou CV), balayez une grille de seuils t sur la probabilité de 0 (ou sur la probabilité de 1 et mappez).
+
+Pour chaque t, calcule N_FN0 et N_FP0 et Coût_total(t).
+
+Choisis le t qui minimise le coût.
+
+Pattern opérationnel sûr : 3-zones (recommandé)
+
+p(reject) >= t_high → refuser automatiquement
+
+p(reject) <= t_low → accepter automatiquement
+
+t_low < p < t_high → revue humaine ou règle d’enquête automatique (réduis erreurs coûteuses sans trop d’interventions humaines).
+
+Améliorations techniques à appliquer
+
+Class weighting / cost-sensitive loss : intégrer cost_FN0 & cost_FP0 dans la loss (ou poids d’échantillons).
+
+Oversampling ciblé de la classe 0 si très peu d’exemples (SMOTE avec prudence).
+
+Ensembles / stacking : souvent améliore la probabilité calibrée.
+
+Focal loss si bruit / exemples durs.
+
+Calibration des probabilités (critique pour thresholding économique).
+
+Monitoring post-déploiement : taux de refus réels, churn post-refus, coût réel par décision → recalibrer tous les X mois.
+
+Métriques à suivre en production
+
+Expected monetary cost per decision (PRIORITAIRE).
+
+Precision₀, Recall₀, PR-AUC (en traitant 0 comme « positive » pour la courbe).
+
+Taux de recours humain, taux de churn suite à refus, taux d’appels / contestations.
+
+Script Python prêt à l’emploi
+
+Voici un script que tu peux lancer (scikit-learn) : il calcule precision/recall pour la classe 0, explore les seuils et retourne le seuil qui minimise le coût attendu, plus suggestion de t_low / t_high.
+
+# Requirements: numpy, pandas, scikit-learn
+import numpy as np
+import pandas as pd
+from sklearn.metrics import confusion_matrix, precision_score, recall_score
+
+def evaluate_thresholds(y_true, prob_reject, cost_FP0, cost_FN0, n_thresholds=101):
+    """
+    y_true: array-like of true labels (1=accept, 0=reject)
+    prob_reject: model probabilities P(reject=0) (same length)
+    cost_FP0: cost when predict reject (0) but true is accept (1)  -> false positive for class 0
+    cost_FN0: cost when predict accept (1) but true is reject (0)  -> false negative for class 0
+    Returns: DataFrame with metrics per threshold and the best threshold by expected cost.
+    """
+    ths = np.linspace(0.0, 1.0, n_thresholds)
+    rows = []
+    for t in ths:
+        y_pred0 = (prob_reject >= t).astype(int)  # 1 means predict reject here; we'll remap next
+        # map to original labels: pred = 0 if predict reject, else 1
+        y_pred = np.where(y_pred0==1, 0, 1)
+        tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0,1]).ravel()
+        # For class 0 metrics, define:
+        # TP0 = correctly predicted 0 = tn (because confusion_matrix with labels=[0,1] gives tn)
+        TP0 = tn
+        FP0 = fn   # predicted 0? careful: for class 0, FP0 = predicted 0 but true 1 -> that's fp from reversed perspective; but simpler compute from confusion:
+        # Let's compute class-0 precision/recall directly:
+        # predicted_reject_count = number of y_pred == 0
+        pred_reject_count = (y_pred == 0).sum()
+        true_reject_count = (y_true == 0).sum()
+        # Compute precision0 = P(true=0 | pred=0)
+        if pred_reject_count == 0:
+            precision0 = np.nan
+        else:
+            precision0 = ((y_pred == 0) & (y_true == 0)).sum() / pred_reject_count
+        # recall0 = P(pred=0 | true=0)
+        recall0 = ((y_pred == 0) & (y_true == 0)).sum() / max(1, true_reject_count)
+        # count errors relevant to costs:
+        FN0 = ((y_pred == 1) & (y_true == 0)).sum()  # accepted when should reject
+        FP0 = ((y_pred == 0) & (y_true == 1)).sum()  # rejected when should accept
+        expected_cost = FP0 * cost_FP0 + FN0 * cost_FN0
+        rows.append({
+            'threshold': t,
+            'pred_rejects': pred_reject_count,
+            'true_rejects': true_reject_count,
+            'precision0': precision0,
+            'recall0': recall0,
+            'FP0': FP0,
+            'FN0': FN0,
+            'expected_cost': expected_cost
+        })
+    df = pd.DataFrame(rows)
+    best = df.loc[df['expected_cost'].idxmin()]
+    return df, best
+
+# Exemple d'utilisation (remplace y_true/prob_reject par tes données)
+# y_true = np.array([...])
+# prob_reject = np.array([...])  # P(reject=0) de ton modèle (calibrée idéalement)
+# cost_FP0 = 800   # exemple: coût d'un refus injustifié
+# cost_FN0 = 5000  # exemple: coût d'accepter qqch qui aurait dû être refusé
+# df, best = evaluate_thresholds(y_true, prob_reject, cost_FP0, cost_FN0)
+# print("Seuil optimal (min cost):", best['threshold'], "expected_cost:", best['expected_cost'])
+
+Recommandation finale, directe
+
+Estime (même approx.) cost_FP0 et cost_FN0. Si tu hésites, construis scénarios pessimiste / réaliste / optimiste.
+
+Calibre ton modèle et utilise le script ci-dessus pour choisir un seuil économique — c’est nettement mieux que d’optimiser precision ou recall isolément.
+
+Déploie avec une zone de revue humaine pour les décisions à risque.
+
+Surveille coûts / churn et réajuste régulièrement.
+
+Si tu veux, je peux :
+
+t’adapter le script pour traiter la probabilité de 1 (si ton modèle sort P(accept)=1 plutôt que P(reject)=0),
+
+ou te montrer un petit exemple chiffré (jeu synthétique) pour illustrer comment le seuil change selon cost_FN0/cost_FP0. Tu veux que je génère cet exemple tout de suite ?
